@@ -254,8 +254,8 @@ ICON_192_PNG = _make_car_png(192)
 ICON_512_PNG = _make_car_png(512)
 
 MANIFEST_JSON = json.dumps({
-    "name": "New Verma Car Bazar",
-    "short_name": "Verma Car Bazar",
+    "name": "New Verma Car SALES",
+    "short_name": "Verma Car SALES",
     "description": "Used Car Dealer Management for inventory, expenses, payments, documents, and reports.",
     "start_url": "/",
     "scope": "/",
@@ -275,7 +275,7 @@ APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
 </svg>"""
 
 SERVICE_WORKER_JS = """
-const CACHE_NAME = "verma-car-bazar-v1";
+const CACHE_NAME = "verma-car-sales-v1";
 self.addEventListener("install", (event) => {
   self.skipWaiting();
 });
@@ -367,16 +367,16 @@ TEMPLATE = """
   <meta name="theme-color" content="#142b45">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="Verma Car Bazar">
+  <meta name="apple-mobile-web-app-title" content="Verma Car SALES">
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/app-icon.svg">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>NEW VERMA CAR BAZAR</title>
+  <title>NEW VERMA CAR SALES</title>
   <style>{{style}}</style>
 </head>
 <body>
 <header>
-  <div><h1>NEW VERMA CAR BAZAR</h1><small>Used Car Dealer Management</small></div>
+  <div><h1>NEW VERMA CAR SALES</h1><small>Used Car Dealer Management</small></div>
   {% if user %}<div>{{user}} · {{role}} &nbsp; <a class="btn" href="/logout">Logout</a></div>{% endif %}
 </header>
 <main>
