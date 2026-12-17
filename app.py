@@ -1,15 +1,28 @@
-import os, sqlite3, csv, io, json, secrets
-from datetime import datetime
+import os, sqlite3, csv, io, json, secrets, zlib, struct
+from datetime import datetime, timedelta
 from urllib.parse import urlencode
 from urllib.request import urlopen, Request
 from flask import Flask, request, redirect, session, render_template_string, send_from_directory, flash, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+except ImportError:
+    psycopg2 = None
+    RealDictCursor = None
+
 BASE_DIR = "/tmp" if os.environ.get("VERCEL") else os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(BASE_DIR, "dealer.db")
 UPLOADS = os.path.join(BASE_DIR, "uploads")
 os.makedirs(UPLOADS, exist_ok=True)
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+USE_PG = bool(DATABASE_URL)
+
+if USE_PG and psycopg2 is None:
+    raise RuntimeError("DATABASE_URL is set, but psycopg2 is not installed. Add psycopg2-binary to requirements.txt.")
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("APP_SECRET", "change-this-secret-before-sharing")
@@ -23,44 +36,156 @@ ALLOWED = {"pdf", "png", "jpg", "jpeg", "webp"}
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
 
+
+class DBConn:
+    def __init__(self, raw_conn, is_pg):
+        self._conn = raw_conn
+        self.is_pg = is_pg
+
+    def _prep(self, sql):
+        return sql.replace("?", "%s") if self.is_pg else sql
+
+    def execute(self, sql, params=()):
+        q = self._prep(sql)
+        if self.is_pg:
+            cur = self._conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute(q, params)
+            return cur
+        return self._conn.execute(q, params)
+
+    def executescript(self, script):
+        if self.is_pg:
+            cur = self._conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute(script)
+            return cur
+        return self._conn.executescript(script)
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
 def db():
+    if USE_PG:
+        dsn = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+        conn = psycopg2.connect(dsn, connect_timeout=15)
+        return DBConn(conn, True)
     c = sqlite3.connect(DB, timeout=15)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys = ON;")
-    return c
+    return DBConn(c, False)
+
+
+def is_integrity_error(exc):
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    if psycopg2 is not None and isinstance(exc, psycopg2.IntegrityError):
+        return True
+    return False
+
 
 _db_initialized = False
+
 
 def init():
     global _db_initialized
     if _db_initialized:
         return
     c = db()
-    c.execute("PRAGMA journal_mode = WAL;")
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, email TEXT UNIQUE, password TEXT, role TEXT);
-    CREATE TABLE IF NOT EXISTS vehicles(id INTEGER PRIMARY KEY, reg TEXT UNIQUE, make TEXT, model TEXT, year TEXT, km TEXT, purchase REAL DEFAULT 0, purchase_date TEXT, seller TEXT, buyer TEXT, sale REAL DEFAULT 0, sale_date TEXT, status TEXT DEFAULT 'In Stock', notes TEXT, created TEXT);
-    CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, vehicle_id INTEGER, category TEXT, amount REAL, date TEXT, description TEXT, FOREIGN KEY(vehicle_id) REFERENCES vehicles(id));
-    CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, vehicle_id INTEGER, party TEXT, party_name TEXT, direction TEXT, amount REAL, date TEXT, mode TEXT, note TEXT, FOREIGN KEY(vehicle_id) REFERENCES vehicles(id));
-    CREATE TABLE IF NOT EXISTS documents(id INTEGER PRIMARY KEY, vehicle_id INTEGER, party TEXT, title TEXT, filename TEXT, uploaded TEXT, FOREIGN KEY(vehicle_id) REFERENCES vehicles(id));
-
-    CREATE INDEX IF NOT EXISTS idx_vehicles_status ON vehicles(status);
-    CREATE INDEX IF NOT EXISTS idx_vehicles_reg ON vehicles(reg);
-    CREATE INDEX IF NOT EXISTS idx_expenses_vid ON expenses(vehicle_id);
-    CREATE INDEX IF NOT EXISTS idx_payments_vid ON payments(vehicle_id);
-    CREATE INDEX IF NOT EXISTS idx_documents_vid ON documents(vehicle_id);
-    """)
-    cols = [row["name"] for row in c.execute("PRAGMA table_info(users)").fetchall()]
-    if "email" not in cols:
-        c.execute("ALTER TABLE users ADD COLUMN email TEXT")
+    if USE_PG:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users(
+            id SERIAL PRIMARY KEY,
+            username TEXT UNIQUE,
+            email TEXT UNIQUE,
+            phone TEXT UNIQUE,
+            password TEXT,
+            role TEXT
+        );
+        CREATE TABLE IF NOT EXISTS vehicles(
+            id SERIAL PRIMARY KEY,
+            reg TEXT UNIQUE,
+            make TEXT,
+            model TEXT,
+            year TEXT,
+            km TEXT,
+            purchase DOUBLE PRECISION DEFAULT 0,
+            purchase_date TEXT,
+            seller TEXT,
+            buyer TEXT,
+            sale DOUBLE PRECISION DEFAULT 0,
+            sale_date TEXT,
+            status TEXT DEFAULT 'In Stock',
+            notes TEXT,
+            created TEXT
+        );
+        CREATE TABLE IF NOT EXISTS expenses(
+            id SERIAL PRIMARY KEY,
+            vehicle_id INTEGER REFERENCES vehicles(id),
+            category TEXT,
+            amount DOUBLE PRECISION,
+            date TEXT,
+            description TEXT
+        );
+        CREATE TABLE IF NOT EXISTS payments(
+            id SERIAL PRIMARY KEY,
+            vehicle_id INTEGER REFERENCES vehicles(id),
+            party TEXT,
+            party_name TEXT,
+            direction TEXT,
+            amount DOUBLE PRECISION,
+            date TEXT,
+            mode TEXT,
+            note TEXT
+        );
+        CREATE TABLE IF NOT EXISTS documents(
+            id SERIAL PRIMARY KEY,
+            vehicle_id INTEGER REFERENCES vehicles(id),
+            party TEXT,
+            title TEXT,
+            filename TEXT,
+            uploaded TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_vehicles_status ON vehicles(status);
+        CREATE INDEX IF NOT EXISTS idx_vehicles_reg ON vehicles(reg);
+        CREATE INDEX IF NOT EXISTS idx_expenses_vid ON expenses(vehicle_id);
+        CREATE INDEX IF NOT EXISTS idx_payments_vid ON payments(vehicle_id);
+        CREATE INDEX IF NOT EXISTS idx_documents_vid ON documents(vehicle_id);
+        """)
+        c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT")
+        c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email)")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone)")
+    else:
+        c.execute("PRAGMA journal_mode = WAL;")
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, email TEXT UNIQUE, phone TEXT UNIQUE, password TEXT, role TEXT);
+        CREATE TABLE IF NOT EXISTS vehicles(id INTEGER PRIMARY KEY, reg TEXT UNIQUE, make TEXT, model TEXT, year TEXT, km TEXT, purchase REAL DEFAULT 0, purchase_date TEXT, seller TEXT, buyer TEXT, sale REAL DEFAULT 0, sale_date TEXT, status TEXT DEFAULT 'In Stock', notes TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, vehicle_id INTEGER, category TEXT, amount REAL, date TEXT, description TEXT, FOREIGN KEY(vehicle_id) REFERENCES vehicles(id));
+        CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, vehicle_id INTEGER, party TEXT, party_name TEXT, direction TEXT, amount REAL, date TEXT, mode TEXT, note TEXT, FOREIGN KEY(vehicle_id) REFERENCES vehicles(id));
+        CREATE TABLE IF NOT EXISTS documents(id INTEGER PRIMARY KEY, vehicle_id INTEGER, party TEXT, title TEXT, filename TEXT, uploaded TEXT, FOREIGN KEY(vehicle_id) REFERENCES vehicles(id));
+        CREATE INDEX IF NOT EXISTS idx_vehicles_status ON vehicles(status);
+        CREATE INDEX IF NOT EXISTS idx_vehicles_reg ON vehicles(reg);
+        CREATE INDEX IF NOT EXISTS idx_expenses_vid ON expenses(vehicle_id);
+        CREATE INDEX IF NOT EXISTS idx_payments_vid ON payments(vehicle_id);
+        CREATE INDEX IF NOT EXISTS idx_documents_vid ON documents(vehicle_id);
+        """)
+        cols = [row["name"] for row in c.execute("PRAGMA table_info(users)").fetchall()]
+        if "email" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN email TEXT")
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email)")
+        if "phone" not in cols:
+            c.execute("ALTER TABLE users ADD COLUMN phone TEXT")
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone)")
 
     owner_email = os.environ.get("OWNER_EMAIL", "").strip().lower() or None
     admin_row = c.execute("SELECT id, email FROM users WHERE username='admin'").fetchone()
     if not admin_row:
         c.execute(
-            "INSERT INTO users(username,email,password,role) VALUES(?,?,?,?)",
-            ("admin", owner_email, generate_password_hash("ChangeMe123!"), "owner"),
+            "INSERT INTO users(username,email,phone,password,role) VALUES(?,?,?,?,?)",
+            ("admin", owner_email, None, generate_password_hash("ChangeMe123!"), "owner"),
         )
     elif owner_email and not admin_row["email"]:
         c.execute("UPDATE users SET email=? WHERE id=?", (owner_email, admin_row["id"]))
@@ -69,9 +194,64 @@ def init():
     c.close()
     _db_initialized = True
 
+
 @app.before_request
 def ensure_db():
     init()
+
+
+def _make_car_png(size):
+    bg = (20, 43, 69, 255)
+    fg = (255, 255, 255, 255)
+    radius = max(8, size // 5)
+    pixels = bytearray()
+
+    def inside_rounded_rect(x, y):
+        if x < radius and y < radius:
+            return (x - radius) ** 2 + (y - radius) ** 2 <= radius ** 2
+        if x >= size - radius and y < radius:
+            return (x - (size - radius - 1)) ** 2 + (y - radius) ** 2 <= radius ** 2
+        if x < radius and y >= size - radius:
+            return (x - radius) ** 2 + (y - (size - radius - 1)) ** 2 <= radius ** 2
+        if x >= size - radius and y >= size - radius:
+            return (x - (size - radius - 1)) ** 2 + (y - (size - radius - 1)) ** 2 <= radius ** 2
+        return True
+
+    def inside_car(u, v):
+        if 0.30 <= u <= 0.70 and 0.34 <= v <= 0.50:
+            if not (0.34 <= u <= 0.48 and 0.38 <= v <= 0.48) and not (0.52 <= u <= 0.66 and 0.38 <= v <= 0.48):
+                return True
+        if 0.20 <= u <= 0.80 and 0.49 <= v <= 0.67:
+            return True
+        if (u - 0.33) ** 2 + (v - 0.68) ** 2 <= 0.075 ** 2:
+            return False
+        if (u - 0.67) ** 2 + (v - 0.68) ** 2 <= 0.075 ** 2:
+            return False
+        return False
+
+    for y in range(size):
+        pixels.append(0)
+        v = (y + 0.5) / size
+        for x in range(size):
+            u = (x + 0.5) / size
+            if not inside_rounded_rect(x, y):
+                pixels.extend((0, 0, 0, 0))
+            elif inside_car(u, v):
+                pixels.extend(fg)
+            else:
+                pixels.extend(bg)
+
+    def chunk(tag, data):
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(pixels), level=6)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+ICON_192_PNG = _make_car_png(192)
+ICON_512_PNG = _make_car_png(512)
 
 MANIFEST_JSON = json.dumps({
     "name": "New Verma Car Bazar",
@@ -83,12 +263,9 @@ MANIFEST_JSON = json.dumps({
     "background_color": "#f3f5f8",
     "theme_color": "#142b45",
     "icons": [
-        {
-            "src": "/app-icon.svg",
-            "sizes": "any",
-            "type": "image/svg+xml",
-            "purpose": "any maskable"
-        }
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/app-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}
     ]
 })
 
@@ -118,17 +295,31 @@ self.addEventListener("fetch", (event) => {
 });
 """
 
+
 @app.route("/manifest.json")
 def manifest():
     return Response(MANIFEST_JSON, mimetype="application/manifest+json")
+
+
+@app.route("/icon-192.png")
+def icon_192():
+    return Response(ICON_192_PNG, mimetype="image/png")
+
+
+@app.route("/icon-512.png")
+def icon_512():
+    return Response(ICON_512_PNG, mimetype="image/png")
+
 
 @app.route("/app-icon.svg")
 def app_icon():
     return Response(APP_ICON_SVG, mimetype="image/svg+xml")
 
+
 @app.route("/sw.js")
 def service_worker():
     return Response(SERVICE_WORKER_JS, mimetype="application/javascript", headers={"Service-Worker-Allowed": "/"})
+
 
 STYLE = """
 *{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#172536;font-family:Arial,sans-serif;-webkit-tap-highlight-color:transparent}
@@ -150,6 +341,10 @@ table{width:100%;border-collapse:collapse;min-width:650px}th,td{text-align:left;
 .google-btn{width:100%;text-align:center;background:#fff;border:1px solid #cfd8e3;color:#172536;font-weight:bold;margin-top:10px}
 .divider{text-align:center;color:#718096;font-size:12px;margin:12px 0}
 .actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.pw-wrap{position:relative;display:flex;align-items:center}
+.pw-wrap input{padding-right:46px}
+.pw-eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);background:transparent;color:#566579;border:0;min-height:32px;width:36px;padding:4px;font-size:17px}
+.forgot-link{display:inline-block;margin-top:8px;font-size:13px;color:#1769aa;text-decoration:none;text-align:right}
 @media(max-width:760px){
   header{padding:14px 16px}
   header h1{font-size:18px}
@@ -175,7 +370,7 @@ TEMPLATE = """
   <meta name="apple-mobile-web-app-title" content="Verma Car Bazar">
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/app-icon.svg">
-  <link rel="apple-touch-icon" href="/app-icon.svg">
+  <link rel="apple-touch-icon" href="/icon-192.png">
   <title>NEW VERMA CAR BAZAR</title>
   <style>{{style}}</style>
 </head>
@@ -192,6 +387,19 @@ TEMPLATE = """
   {{body|safe}}
 </main>
 <script>
+function togglePw(id, btn) {
+  const inp = document.getElementById(id);
+  if (!inp) return;
+  if (inp.type === "password") {
+    inp.type = "text";
+    btn.textContent = "🙈";
+    btn.title = "Hide password";
+  } else {
+    inp.type = "password";
+    btn.textContent = "👁";
+    btn.title = "Show password";
+  }
+}
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", function () {
     navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () {});
@@ -202,14 +410,33 @@ if ("serviceWorker" in navigator) {
 </html>
 """
 
+
+def pw_field(input_id, name, required=True, minlength=None, placeholder=""):
+    req_attr = "required" if required else ""
+    min_attr = f'minlength="{minlength}"' if minlength else ""
+    ph_attr = f'placeholder="{placeholder}"' if placeholder else ""
+    return f"""<div class="pw-wrap">
+        <input id="{input_id}" type="password" name="{name}" {req_attr} {min_attr} {ph_attr}>
+        <button type="button" class="pw-eye" onclick="togglePw('{input_id}', this)" title="Show password" aria-label="Toggle password visibility">👁</button>
+    </div>"""
+
+
 def page(body):
     return render_template_string(TEMPLATE, body=body, style=STYLE, user=session.get("user"), role=session.get("role"), request=request)
+
 
 def logged():
     return bool(session.get("user"))
 
+
 def can_delete():
     return session.get("user") == "admin" or session.get("role") in ("owner", "admin")
+
+
+def normalize_phone(raw):
+    digits = "".join(ch for ch in (raw or "") if ch.isdigit())
+    return digits[-10:] if len(digits) >= 10 else digits
+
 
 def delete_button_html(vid, label="Delete"):
     if not can_delete():
@@ -218,8 +445,11 @@ def delete_button_html(vid, label="Delete"):
         <button type="submit" class="danger">{label}</button>
     </form>"""
 
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    if request.method == "GET":
+        session.clear()
     mode = request.args.get("mode", "email")
     if request.method == "POST":
         mode = request.form.get("mode", "email")
@@ -231,6 +461,8 @@ def login():
             u = c.execute("SELECT * FROM users WHERE LOWER(username)=? OR LOWER(email)=?", (identifier, identifier)).fetchone()
         c.close()
         if u and check_password_hash(u["password"], request.form["password"]):
+            session.clear()
+            session.permanent = False
             session["user"] = u["username"]
             session["role"] = u["role"]
             return redirect("/")
@@ -261,7 +493,8 @@ def login():
         <label id="idLabel">{input_label}</label>
         <input id="idInput" name="identifier" type="{input_type}" placeholder="{input_placeholder}" required>
         <label>Password</label>
-        <input type="password" name="password" required>
+        {pw_field("login_pw", "password", required=True)}
+        <a class="forgot-link" href="/forgot-password">Forgot Password?</a>
         <button class="primary" id="submitBtn">{submit_text}</button>
     </form>
     {google_html}
@@ -280,6 +513,103 @@ def login():
     }}
     </script>""")
 
+
+@app.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    step = request.args.get("step", "request")
+    if request.method == "POST":
+        action = request.form.get("action", "request")
+        if action == "request":
+            identifier = request.form.get("identifier", "").strip()
+            ident_lower = identifier.lower()
+            ident_phone = normalize_phone(identifier)
+
+            c = db()
+            u = None
+            if "@" in ident_lower:
+                u = c.execute("SELECT * FROM users WHERE LOWER(email)=?", (ident_lower,)).fetchone()
+            elif ident_phone:
+                rows = c.execute("SELECT * FROM users WHERE phone IS NOT NULL").fetchall()
+                for r in rows:
+                    if normalize_phone(r["phone"]) == ident_phone:
+                        u = r
+                        break
+            c.close()
+
+            if not u:
+                flash("No account found matching that Email ID or Phone Number.")
+                return redirect("/forgot-password")
+
+            otp = f"{secrets.randbelow(900000) + 100000}"
+            session["reset_uid"] = u["id"]
+            session["reset_otp"] = otp
+            session["reset_exp"] = (datetime.utcnow() + timedelta(minutes=10)).isoformat()
+            flash(f"Verification code generated for {u['username']}: {otp} (valid for 10 minutes).")
+            return redirect("/forgot-password?step=reset")
+
+        if action == "reset":
+            uid = session.get("reset_uid")
+            otp_saved = session.get("reset_otp")
+            exp_str = session.get("reset_exp")
+            otp_in = request.form.get("otp", "").strip()
+            new_pw = request.form.get("new_password", "")
+            confirm_pw = request.form.get("confirm_password", "")
+
+            if not uid or not otp_saved or not exp_str or datetime.utcnow() > datetime.fromisoformat(exp_str):
+                session.pop("reset_uid", None)
+                session.pop("reset_otp", None)
+                session.pop("reset_exp", None)
+                flash("Reset session expired. Please request a new code.")
+                return redirect("/forgot-password")
+            if otp_in != otp_saved:
+                flash("Invalid verification code.")
+                return redirect("/forgot-password?step=reset")
+            if len(new_pw) < 8:
+                flash("Password must be at least 8 characters.")
+                return redirect("/forgot-password?step=reset")
+            if new_pw != confirm_pw:
+                flash("Passwords do not match.")
+                return redirect("/forgot-password?step=reset")
+
+            c = db()
+            c.execute("UPDATE users SET password=? WHERE id=?", (generate_password_hash(new_pw), uid))
+            c.commit()
+            c.close()
+
+            session.pop("reset_uid", None)
+            session.pop("reset_otp", None)
+            session.pop("reset_exp", None)
+            flash("Password reset successfully. Please log in with your new password.")
+            return redirect("/login")
+
+    if step == "reset" and session.get("reset_uid"):
+        return page(f"""<div class="card" style="max-width:440px;margin:30px auto">
+        <h2>Reset Password</h2>
+        <p class="muted">Enter the 6-digit verification code and your new password.</p>
+        <form method="post" class="field">
+            <input type="hidden" name="action" value="reset">
+            <label>Verification Code (6 digits)</label>
+            <input name="otp" inputmode="numeric" maxlength="6" placeholder="123456" required>
+            <label>New Password</label>
+            {pw_field("reset_new_pw", "new_password", required=True, minlength=8)}
+            <label>Confirm New Password</label>
+            {pw_field("reset_confirm_pw", "confirm_password", required=True, minlength=8)}
+            <button class="primary">Update Password</button>
+            <a class="forgot-link" href="/login">Back to Login</a>
+        </form></div>""")
+
+    return page("""<div class="card" style="max-width:440px;margin:30px auto">
+    <h2>Forgot Password</h2>
+    <p class="muted">Enter your registered <b>Email ID</b> or <b>10-digit Phone Number</b> to reset your password.</p>
+    <form method="post" class="field">
+        <input type="hidden" name="action" value="request">
+        <label>Email ID or Phone Number</label>
+        <input name="identifier" placeholder="you@gmail.com or 9876543210" required>
+        <button class="primary">Get Verification Code</button>
+        <a class="forgot-link" href="/login">Back to Login</a>
+    </form></div>""")
+
+
 @app.route("/login/google")
 def login_google():
     if not (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET):
@@ -297,6 +627,7 @@ def login_google():
         "prompt": "select_account",
     })
     return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + params)
+
 
 @app.route("/login/google/callback")
 def login_google_callback():
@@ -335,21 +666,26 @@ def login_google_callback():
     if not u:
         flash(f"No staff account is linked to {email}. Sign in with Username Login and add this email in Account or Staff first.")
         return redirect("/login")
+    session.clear()
+    session.permanent = False
     session["user"] = u["username"]
     session["role"] = u["role"]
     return redirect("/")
+
 
 @app.route("/logout")
 def logout():
     session.clear()
     return redirect("/login")
 
+
 @app.before_request
 def protect():
-    if request.endpoint in ("login", "login_google", "login_google_callback", "manifest", "app_icon", "service_worker", "static"):
+    if request.endpoint in ("login", "forgot_password", "login_google", "login_google_callback", "manifest", "app_icon", "icon_192", "icon_512", "service_worker", "static"):
         return None
     if not logged():
         return redirect("/login")
+
 
 @app.route("/account", methods=["GET", "POST"])
 def account():
@@ -357,6 +693,7 @@ def account():
     u = c.execute("SELECT * FROM users WHERE username=?", (session["user"],)).fetchone()
     if request.method == "POST":
         new_email = request.form.get("email", "").strip().lower() or None
+        new_phone = normalize_phone(request.form.get("phone", "")) or None
         new_pw = request.form.get("new_password", "")
         cur_pw = request.form.get("current_password", "")
         if not check_password_hash(u["password"], cur_pw):
@@ -364,24 +701,31 @@ def account():
         else:
             try:
                 if new_pw:
-                    c.execute("UPDATE users SET email=?, password=? WHERE id=?", (new_email, generate_password_hash(new_pw), u["id"]))
+                    c.execute("UPDATE users SET email=?, phone=?, password=? WHERE id=?", (new_email, new_phone, generate_password_hash(new_pw), u["id"]))
                 else:
-                    c.execute("UPDATE users SET email=? WHERE id=?", (new_email, u["id"]))
+                    c.execute("UPDATE users SET email=?, phone=? WHERE id=?", (new_email, new_phone, u["id"]))
                 c.commit()
-                flash("Account settings saved. You can now use Email ID Login.")
+                flash("Account settings saved. You can now use Email ID Login and Forgot Password with Email or Phone.")
                 u = c.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
-            except sqlite3.IntegrityError:
-                flash("That email is already linked to another user.")
+            except Exception as exc:
+                if is_integrity_error(exc):
+                    flash("That email or phone number is already linked to another user.")
+                else:
+                    raise
     c.close()
     return page(f"""<div class="card" style="max-width:520px"><h2>My Account</h2>
-    <p class="muted">Link your actual Email ID here so you can log in using the <b>Email ID Login</b> button.</p>
+    <p class="muted">Link your Email ID and Phone Number here so you can log in and use <b>Forgot Password</b>.</p>
     <form method="post" class="field">
         <label>Username</label><input value="{u['username']}" disabled>
         <label>Email ID</label><input type="email" name="email" value="{u['email'] or ''}" placeholder="vermapriyank730@gmail.com" required>
-        <label>Current Password (required to save)</label><input type="password" name="current_password" required>
-        <label>New Password (leave blank to keep current)</label><input type="password" name="new_password" minlength="8">
-        <button class="primary">Save Email & Password</button>
+        <label>Phone Number (for Forgot Password)</label><input type="tel" name="phone" value="{u['phone'] or ''}" placeholder="9876543210">
+        <label>Current Password (required to save)</label>
+        {pw_field("acc_cur_pw", "current_password", required=True)}
+        <label>New Password (leave blank to keep current)</label>
+        {pw_field("acc_new_pw", "new_password", required=False, minlength=8)}
+        <button class="primary">Save Email, Phone & Password</button>
     </form></div>""")
+
 
 @app.route("/")
 def home():
@@ -395,7 +739,7 @@ def home():
             COALESCE(SUM(CASE WHEN status='Sold' THEN (sale - purchase) ELSE 0 END), 0) AS gross_sold_margin
         FROM vehicles
     """).fetchone()
-    exp = c.execute("SELECT COALESCE(SUM(amount),0) FROM expenses").fetchone()[0]
+    exp = c.execute("SELECT COALESCE(SUM(amount),0) AS total_exp FROM expenses").fetchone()["total_exp"]
     recent_vehicles = c.execute("SELECT * FROM vehicles ORDER BY id DESC").fetchall()
     c.close()
 
@@ -429,6 +773,7 @@ def home():
     <div class="card"><h3>Vehicle Details</h3>{role_note}
     <div class="tablewrap"><table><tr><th>ID</th><th>Registration</th><th>Vehicle</th><th>Purchase</th><th>Status</th><th>Details</th>{del_th}</tr>{trs}</table></div></div>"""
     return page(body)
+
 
 @app.route("/vehicles")
 def vehicles():
@@ -470,6 +815,7 @@ def vehicles():
     <p><a class="btn primary" href="/vehicle/new">+ Add Vehicle</a></p>
     <div class="tablewrap"><table><tr><th>ID</th><th>Registration</th><th>Vehicle</th><th>Year</th><th>Purchase</th><th>Status</th><th></th>{del_th}</tr>{trs}</table></div></div>""")
 
+
 @app.route("/vehicle/new", methods=["GET", "POST"])
 def vehicle_new():
     if request.method == "POST":
@@ -495,8 +841,11 @@ def vehicle_new():
             c.commit()
             flash("Vehicle saved.")
             return redirect("/vehicles")
-        except sqlite3.IntegrityError:
-            flash("This registration number already exists.")
+        except Exception as exc:
+            if is_integrity_error(exc):
+                flash("This registration number already exists.")
+            else:
+                raise
         finally:
             c.close()
     return page("""<div class="card"><h2>Add Vehicle</h2><form method="post" class="form">
@@ -505,6 +854,7 @@ def vehicle_new():
     <div class="field">Kilometres<input name="km"></div><div class="field">Purchase Price (₹)<input type="number" step="0.01" name="purchase" required></div>
     <div class="field">Purchase Date<input type="date" name="purchase_date"></div><div class="field">Seller Name<input name="seller"></div>
     <div class="field" style="grid-column:1/-1">Notes<textarea name="notes"></textarea></div><button class="primary">Save Vehicle</button></form></div>""")
+
 
 @app.route("/vehicle/<int:vid>/edit", methods=["POST"])
 def vehicle_edit(vid):
@@ -528,11 +878,15 @@ def vehicle_edit(vid):
         )
         c.commit()
         flash("Vehicle details updated.")
-    except sqlite3.IntegrityError:
-        flash("Another vehicle already uses that registration number.")
+    except Exception as exc:
+        if is_integrity_error(exc):
+            flash("Another vehicle already uses that registration number.")
+        else:
+            raise
     finally:
         c.close()
     return redirect(f"/vehicle/{vid}")
+
 
 @app.route("/vehicle/<int:vid>/delete", methods=["POST"])
 def vehicle_delete(vid):
@@ -561,6 +915,7 @@ def vehicle_delete(vid):
     c.close()
     flash(f"Deleted vehicle {v['reg']} ({v['make']} {v['model']}).")
     return redirect("/")
+
 
 @app.route("/vehicle/<int:vid>", methods=["GET"])
 def vehicle_detail(vid):
@@ -618,7 +973,8 @@ def vehicle_detail(vid):
 
     <div class="card"><h3>Add Expense</h3><form method="post" action="/expense/add" class="form"><input type="hidden" name="vehicle_id" value="{vid}"><div class="field">Category<input name="category" required placeholder="Service / Tyres / Repair"></div><div class="field">Amount<input name="amount" type="number" step="0.01" required></div><div class="field">Date<input name="date" type="date"></div><div class="field">Description<input name="description"></div><button class="primary">Save Expense</button></form><div class="tablewrap"><table><tr><th>Date</th><th>Category</th><th>Amount</th><th>Description</th></tr>{rows}</table></div></div>
     <div class="card"><h3>Payments</h3><form method="post" action="/payment/add" class="form"><input type="hidden" name="vehicle_id" value="{vid}"><div class="field">Party Type<select name="party"><option>Seller</option><option>Buyer</option><option>Other</option></select></div><div class="field">Party Name<input name="party_name" required></div><div class="field">Direction<select name="direction"><option>Paid</option><option>Received</option></select></div><div class="field">Amount<input name="amount" type="number" step="0.01" required></div><div class="field">Date<input name="date" type="date"></div><div class="field">Mode<select name="mode"><option>Cash</option><option>Bank Transfer</option><option>UPI</option><option>Cheque</option></select></div><div class="field" style="grid-column:1/-1">Note<input name="note"></div><button class="primary">Save Payment</button></form><div class="tablewrap"><table><tr><th>Date</th><th>Party</th><th>Direction</th><th>Amount</th><th>Mode</th></tr>{payrows}</table></div></div>
-    <div class="card"><h3>Documents</h3><form method="post" action="/document/add" enctype="multipart/form-data" class="form"><input type="hidden" name="vehicle_id" value="{vid}"><div class="field">Document Title<input name="title" required placeholder="RC / Insurance / Seller ID"></div><div class="field">Belongs To<select name="party"><option>Vehicle</option><option>Seller</option><option>Buyer</option></select></div><div class="field">Choose File<input type="file" name="file" required></div><button class="primary">Upload Document</button></form><ul>{docrows}</ul></div>""")
+    <div class="card"><h3>Documents</h3><form method="post" action="/document/add" enctype="multipart/form-data" class="form"><input type="hidden" name="vehicle_id" value="{vid}"><div class="field">Document Title<input name="title" required placeholder="RC / Insurance / Seller ID"></div><div class="field">Belongs To<select name="party"><option>Vehicle</option><option>Seller</option><option>Buyer</option></select></div><div class="field">Choose Files (multiple PDFs allowed)<input type="file" name="file" multiple accept=".pdf,.png,.jpg,.jpeg,.webp" required></div><button class="primary">Upload Document(s)</button></form><ul>{docrows}</ul></div>""")
+
 
 @app.route("/vehicle/<int:vid>/sale", methods=["POST"])
 def sale(vid):
@@ -630,6 +986,7 @@ def sale(vid):
     flash("Vehicle sale details updated.")
     return redirect(f"/vehicle/{vid}")
 
+
 @app.route("/expense/add", methods=["POST"])
 def expense_add():
     f = request.form
@@ -639,6 +996,7 @@ def expense_add():
     c.close()
     flash("Expense saved.")
     return redirect(f"/vehicle/{f['vehicle_id']}")
+
 
 @app.route("/payment/add", methods=["POST"])
 def payment_add():
@@ -650,30 +1008,47 @@ def payment_add():
     flash("Payment saved.")
     return redirect(f"/vehicle/{f['vehicle_id']}")
 
+
 @app.route("/document/add", methods=["POST"])
 def document_add():
     f = request.form
-    file = request.files.get("file")
-    if not file or not file.filename:
-        flash("Choose a file.")
+    files = [fl for fl in request.files.getlist("file") if fl and fl.filename]
+    if not files:
+        flash("Choose at least one file.")
         return redirect(f"/vehicle/{f['vehicle_id']}")
-    name = secure_filename(file.filename)
-    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    if ext not in ALLOWED:
-        flash("Allowed formats: PDF, JPG, PNG, WEBP.")
-        return redirect(f"/vehicle/{f['vehicle_id']}")
-    safe = f"{datetime.now().strftime('%Y%m%d%H%M%S%f')}_{name}"
-    file.save(os.path.join(UPLOADS, safe))
+
+    base_title = f["title"].strip()
+    saved_count = 0
+    skipped = []
     c = db()
-    c.execute("INSERT INTO documents(vehicle_id,party,title,filename,uploaded) VALUES(?,?,?,?,?)", (f["vehicle_id"], f["party"], f["title"], safe, datetime.now().isoformat()))
+    for fl in files:
+        name = secure_filename(fl.filename)
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if ext not in ALLOWED:
+            skipped.append(fl.filename)
+            continue
+        safe = f"{datetime.now().strftime('%Y%m%d%H%M%S%f')}_{name}"
+        fl.save(os.path.join(UPLOADS, safe))
+        doc_title = base_title if len(files) == 1 else f"{base_title} - {name}"
+        c.execute(
+            "INSERT INTO documents(vehicle_id,party,title,filename,uploaded) VALUES(?,?,?,?,?)",
+            (f["vehicle_id"], f["party"], doc_title, safe, datetime.now().isoformat()),
+        )
+        saved_count += 1
     c.commit()
     c.close()
-    flash("Document uploaded.")
+
+    if saved_count:
+        flash(f"Uploaded {saved_count} document(s).")
+    if skipped:
+        flash(f"Skipped unsupported file(s): {', '.join(skipped)}. Allowed: PDF, JPG, PNG, WEBP.")
     return redirect(f"/vehicle/{f['vehicle_id']}")
+
 
 @app.route("/uploads/<path:name>")
 def uploaded(name):
     return send_from_directory(UPLOADS, name)
+
 
 @app.route("/expenses")
 def expenses():
@@ -682,6 +1057,7 @@ def expenses():
     c.close()
     trs = "".join(f"<tr><td>{r['date']}</td><td>{r['reg']}</td><td>{r['make']} {r['model']}</td><td>{r['category']}</td><td>₹{r['amount']:,.0f}</td><td>{r['description'] or ''}</td></tr>" for r in rows)
     return page(f"<div class='card'><h2>All Expenses</h2><div class='tablewrap'><table><tr><th>Date</th><th>Reg No.</th><th>Vehicle</th><th>Category</th><th>Amount</th><th>Description</th></tr>{trs}</table></div></div>")
+
 
 @app.route("/payments")
 def payments():
@@ -695,6 +1071,7 @@ def payments():
     <p class='muted'>Total Received: <b>₹{recv_total:,.0f}</b> · Total Paid: <b>₹{paid_total:,.0f}</b> · Net Ledger Cashflow: <b>₹{(recv_total - paid_total):,.0f}</b></p>
     <div class='tablewrap'><table><tr><th>Date</th><th>Vehicle</th><th>Party</th><th>Paid / Received</th><th>Amount</th><th>Mode</th></tr>{trs}</table></div></div>""")
 
+
 @app.route("/documents")
 def documents():
     c = db()
@@ -703,13 +1080,15 @@ def documents():
     trs = "".join(f"<tr><td>{r['reg']}</td><td>{r['party']}</td><td>{r['title']}</td><td><a href='/uploads/{r['filename']}' target='_blank'>Open</a></td></tr>" for r in rows)
     return page(f"<div class='card'><h2>Document Centre</h2><div class='tablewrap'><table><tr><th>Vehicle</th><th>Belongs To</th><th>Document</th><th>File</th></tr>{trs}</table></div></div>")
 
+
 @app.route("/reports")
 def reports():
     c = db()
-    rows = c.execute("SELECT v.*,COALESCE((SELECT SUM(amount) FROM expenses e WHERE e.vehicle_id=v.id),0) ex FROM vehicles v ORDER BY id DESC").fetchall()
+    rows = c.execute("SELECT v.*,COALESCE((SELECT SUM(amount) FROM expenses e WHERE e.vehicle_id=v.id),0) AS ex FROM vehicles v ORDER BY v.id DESC").fetchall()
     c.close()
     trs = "".join(f"<tr><td>{r['reg']}</td><td>{r['make']} {r['model']}</td><td>₹{r['purchase']:,.0f}</td><td>₹{r['ex']:,.0f}</td><td>₹{r['sale']:,.0f}</td><td>₹{(r['sale']-r['purchase']-r['ex']):,.0f}</td><td>{r['status']}</td></tr>" for r in rows)
     return page(f"<div class='card'><h2>Vehicle Profit / Loss Report</h2><div class='tablewrap'><table><tr><th>Reg No.</th><th>Vehicle</th><th>Purchase</th><th>Expenses</th><th>Sale</th><th>Profit / Loss</th><th>Status</th></tr>{trs}</table></div><p><a class='btn primary' href='/export.csv'>Download CSV Report</a></p></div>")
+
 
 @app.route("/export.csv")
 def export():
@@ -723,7 +1102,7 @@ def export():
 
     c = db()
     rows = c.execute(
-        f"SELECT v.reg,v.make,v.model,v.year,v.purchase,v.sale,v.status,COALESCE((SELECT SUM(amount) FROM expenses e WHERE e.vehicle_id=v.id),0) expenses FROM vehicles v WHERE {' AND '.join(clauses)} ORDER BY v.id DESC",
+        f"SELECT v.reg,v.make,v.model,v.year,v.purchase,v.sale,v.status,COALESCE((SELECT SUM(amount) FROM expenses e WHERE e.vehicle_id=v.id),0) AS expenses FROM vehicles v WHERE {' AND '.join(clauses)} ORDER BY v.id DESC",
         tuple(params),
     ).fetchall()
     c.close()
@@ -734,6 +1113,7 @@ def export():
         w.writerow([r["reg"], r["make"], r["model"], r["year"], r["purchase"], r["sale"], r["status"], r["expenses"], r["sale"] - r["purchase"] - r["expenses"]])
     return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=dealer-report.csv"})
 
+
 @app.route("/staff", methods=["GET", "POST"])
 def staff():
     if session.get("role") not in ("owner", "admin") and session.get("user") != "admin":
@@ -741,23 +1121,35 @@ def staff():
     if request.method == "POST":
         f = request.form
         email = f.get("email", "").strip().lower() or None
+        phone = normalize_phone(f.get("phone", "")) or None
         role = f["role"] if f["role"] in ("staff", "manager", "admin") else "staff"
         try:
             c = db()
             c.execute(
-                "INSERT INTO users(username,email,password,role) VALUES(?,?,?,?)",
-                (f["username"].strip(), email, generate_password_hash(f["password"]), role),
+                "INSERT INTO users(username,email,phone,password,role) VALUES(?,?,?,?,?)",
+                (f["username"].strip(), email, phone, generate_password_hash(f["password"]), role),
             )
             c.commit()
             c.close()
             flash("Staff user created.")
-        except sqlite3.IntegrityError:
-            flash("Username or email already exists.")
+        except Exception as exc:
+            if is_integrity_error(exc):
+                flash("Username, email, or phone already exists.")
+            else:
+                raise
     c = db()
-    users = c.execute("SELECT username,email,role FROM users ORDER BY id").fetchall()
+    users = c.execute("SELECT username,email,phone,role FROM users ORDER BY id").fetchall()
     c.close()
-    trs = "".join(f"<tr><td>{u['username']}</td><td>{u['email'] or '—'}</td><td>{u['role']}</td></tr>" for u in users)
-    return page(f"""<div class="card"><h2>Staff Accounts</h2><form method="post" class="form"><div class="field">Username<input name="username" required></div><div class="field">Email (optional)<input type="email" name="email" placeholder="user@example.com"></div><div class="field">Temporary Password<input name="password" required minlength="8"></div><div class="field">Role<select name="role"><option value="staff">Staff</option><option value="manager">Manager</option><option value="admin">Admin</option></select></div><button class="primary">Create Staff Login</button></form></div><div class="card"><h3>Users</h3><table><tr><th>Username</th><th>Email</th><th>Role</th></tr>{trs}</table></div>""")
+    trs = "".join(f"<tr><td>{u['username']}</td><td>{u['email'] or '—'}</td><td>{u['phone'] or '—'}</td><td>{u['role']}</td></tr>" for u in users)
+    return page(f"""<div class="card"><h2>Staff Accounts</h2><form method="post" class="form">
+    <div class="field">Username<input name="username" required></div>
+    <div class="field">Email (optional)<input type="email" name="email" placeholder="user@example.com"></div>
+    <div class="field">Phone Number (optional)<input type="tel" name="phone" placeholder="9876543210"></div>
+    <div class="field">Temporary Password{pw_field("staff_pw", "password", required=True, minlength=8)}</div>
+    <div class="field">Role<select name="role"><option value="staff">Staff</option><option value="manager">Manager</option><option value="admin">Admin</option></select></div>
+    <button class="primary">Create Staff Login</button></form></div>
+    <div class="card"><h3>Users</h3><table><tr><th>Username</th><th>Email</th><th>Phone</th><th>Role</th></tr>{trs}</table></div>""")
+
 
 if __name__ == "__main__":
     host = "0.0.0.0" if os.environ.get("ALLOW_LAN") == "1" else "127.0.0.1"
