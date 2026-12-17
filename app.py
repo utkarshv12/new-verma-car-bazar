@@ -73,35 +73,133 @@ def init():
 def ensure_db():
     init()
 
+MANIFEST_JSON = json.dumps({
+    "name": "New Verma Car Bazar",
+    "short_name": "Verma Car Bazar",
+    "description": "Used Car Dealer Management for inventory, expenses, payments, documents, and reports.",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "background_color": "#f3f5f8",
+    "theme_color": "#142b45",
+    "icons": [
+        {
+            "src": "/app-icon.svg",
+            "sizes": "any",
+            "type": "image/svg+xml",
+            "purpose": "any maskable"
+        }
+    ]
+})
+
+APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#142b45"/>
+  <path d="M26 74l8-22c2-5 6-8 12-8h36c6 0 10 3 12 8l8 22h6c4 0 6 3 6 6v14c0 3-2 5-5 5h-5v-7c0-6-5-11-11-11s-11 5-11 11v7H51v-7c0-6-5-11-11-11s-11 5-11 11v7h-5c-3 0-5-2-5-5V80c0-3 2-6 6-6zm13-16l-4 14h58l-4-14H39zm1 42a7 7 0 1 0 0-14 7 7 0 0 0 0 14zm48 0a7 7 0 1 0 0-14 7 7 0 0 0 0 14z" fill="#ffffff"/>
+</svg>"""
+
+SERVICE_WORKER_JS = """
+const CACHE_NAME = "verma-car-bazar-v1";
+self.addEventListener("install", (event) => {
+  self.skipWaiting();
+});
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    )
+  );
+  self.clients.claim();
+});
+self.addEventListener("fetch", (event) => {
+  if (event.request.method !== "GET") return;
+  event.respondWith(
+    fetch(event.request).catch(() => caches.match(event.request))
+  );
+});
+"""
+
+@app.route("/manifest.json")
+def manifest():
+    return Response(MANIFEST_JSON, mimetype="application/manifest+json")
+
+@app.route("/app-icon.svg")
+def app_icon():
+    return Response(APP_ICON_SVG, mimetype="image/svg+xml")
+
+@app.route("/sw.js")
+def service_worker():
+    return Response(SERVICE_WORKER_JS, mimetype="application/javascript", headers={"Service-Worker-Allowed": "/"})
+
 STYLE = """
-*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#172536;font-family:Arial,sans-serif}
-header{background:#142b45;color:#fff;padding:20px 4%;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
-header h1{font-size:21px;margin:0}header small{color:#c6d3e0}
-main{max-width:1200px;margin:22px auto;padding:0 16px}.nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
-a,button{cursor:pointer}a.btn,button{border:0;border-radius:8px;padding:10px 13px;background:#e5edf5;color:#17324d;text-decoration:none;display:inline-block;font-size:14px}
-a.active,.primary{background:#1769aa;color:white}.card{background:white;border:1px solid #e1e7ee;border-radius:13px;padding:17px;margin-bottom:15px}
+*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#172536;font-family:Arial,sans-serif;-webkit-tap-highlight-color:transparent}
+header{background:#142b45;color:#fff;padding:16px 4%;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+header h1{font-size:20px;margin:0}header small{color:#c6d3e0}
+main{max-width:1200px;margin:20px auto;padding:0 14px 32px}.nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+a,button{cursor:pointer;min-height:40px}a.btn,button{border:0;border-radius:10px;padding:10px 14px;background:#e5edf5;color:#17324d;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;font-size:14px}
+a.active,.primary{background:#1769aa;color:white}.card{background:white;border:1px solid #e1e7ee;border-radius:14px;padding:16px;margin-bottom:14px}
 .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-.metric{font-size:26px;font-weight:bold;margin-top:8px}.muted{color:#718096;font-size:13px}
-input,select,textarea{width:100%;padding:10px;border:1px solid #d5dde6;border-radius:8px;background:white}
-label{font-size:13px;color:#566579}.field{display:grid;gap:8px}.form{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+.metric{font-size:25px;font-weight:bold;margin-top:8px}.muted{color:#718096;font-size:13px}
+input,select,textarea{width:100%;padding:11px 12px;border:1px solid #d5dde6;border-radius:10px;background:white;font-size:15px}
+label{font-size:13px;color:#566579}.field{display:grid;gap:7px}.form{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
 .filter-bar{display:grid;grid-template-columns:2fr 1fr auto;gap:10px;align-items:end}
-table{width:100%;border-collapse:collapse;min-width:650px}th,td{text-align:left;padding:10px;border-bottom:1px solid #edf0f4;font-size:14px}
-.tablewrap{overflow:auto}.pill{background:#e8f6ed;color:#167044;border-radius:20px;padding:4px 9px;font-size:12px}
-.danger{background:#fff0f0;color:#a22;border:1px solid #f3c2c2}.flash{padding:10px;background:#e8f6ed;border-radius:8px;margin-bottom:12px}
+table{width:100%;border-collapse:collapse;min-width:650px}th,td{text-align:left;padding:11px 10px;border-bottom:1px solid #edf0f4;font-size:14px}
+.tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}.pill{background:#e8f6ed;color:#167044;border-radius:20px;padding:4px 10px;font-size:12px;white-space:nowrap}
+.danger{background:#fff0f0;color:#a22;border:1px solid #f3c2c2}.flash{padding:11px 13px;background:#e8f6ed;border-radius:10px;margin-bottom:12px}
 .mode-tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px}
 .mode-tabs button{width:100%;text-align:center;font-weight:bold}
 .google-btn{width:100%;text-align:center;background:#fff;border:1px solid #cfd8e3;color:#172536;font-weight:bold;margin-top:10px}
 .divider{text-align:center;color:#718096;font-size:12px;margin:12px 0}
 .actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-@media(max-width:760px){.grid,.grid-3{grid-template-columns:repeat(2,1fr)}.form,.filter-bar{grid-template-columns:1fr}main{margin:14px auto}}
+@media(max-width:760px){
+  header{padding:14px 16px}
+  header h1{font-size:18px}
+  .grid,.grid-3{grid-template-columns:1fr 1fr;gap:10px}
+  .metric{font-size:21px}
+  .form,.filter-bar{grid-template-columns:1fr}
+  main{margin:12px auto;padding:0 12px 36px}
+  .nav{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:6px;scrollbar-width:none}
+  .nav::-webkit-scrollbar{display:none}
+  .nav a.btn{flex:0 0 auto;white-space:nowrap}
+}
 """
 
 TEMPLATE = """
-<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>NEW VERMA CAR SALES</title><style>{{style}}</style></head><body>
-<header><div><h1>NEW VERMA CAR SALES</h1><small>Used Car Dealer Management</small></div>{% if user %}<div>{{user}} · {{role}} &nbsp; <a class="btn" href="/logout">Logout</a></div>{% endif %}</header>
-<main>{% for m in get_flashed_messages() %}<div class="flash">{{m}}</div>{% endfor %}{% if user %}<nav class="nav">
-{% for name,path in [('Dashboard','/'),('Vehicles','/vehicles'),('Add Vehicle','/vehicle/new'),('Expenses','/expenses'),('Payments','/payments'),('Documents','/documents'),('Reports','/reports'),('Staff','/staff'),('Account','/account')] %}
-<a class="btn {% if request.path==path %}active{% endif %}" href="{{path}}">{{name}}</a>{% endfor %}</nav>{% endif %}{{body|safe}}</main></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#142b45">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Verma Car Bazar">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/app-icon.svg">
+  <link rel="apple-touch-icon" href="/app-icon.svg">
+  <title>NEW VERMA CAR BAZAR</title>
+  <style>{{style}}</style>
+</head>
+<body>
+<header>
+  <div><h1>NEW VERMA CAR BAZAR</h1><small>Used Car Dealer Management</small></div>
+  {% if user %}<div>{{user}} · {{role}} &nbsp; <a class="btn" href="/logout">Logout</a></div>{% endif %}
+</header>
+<main>
+  {% for m in get_flashed_messages() %}<div class="flash">{{m}}</div>{% endfor %}
+  {% if user %}<nav class="nav">
+  {% for name,path in [('Dashboard','/'),('Vehicles','/vehicles'),('Add Vehicle','/vehicle/new'),('Expenses','/expenses'),('Payments','/payments'),('Documents','/documents'),('Reports','/reports'),('Staff','/staff'),('Account','/account')] %}
+  <a class="btn {% if request.path==path %}active{% endif %}" href="{{path}}">{{name}}</a>{% endfor %}</nav>{% endif %}
+  {{body|safe}}
+</main>
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () {});
+  });
+}
+</script>
+</body>
+</html>
 """
 
 def page(body):
@@ -152,7 +250,7 @@ def login():
     if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
         google_html = '<div class="divider">— OR —</div><a class="btn google-btn" href="/login/google">Continue with Google Mail</a>'
 
-    return page(f"""<div class="card" style="max-width:440px;margin:45px auto">
+    return page(f"""<div class="card" style="max-width:440px;margin:30px auto">
     <h2>Staff Login</h2>
     <div class="mode-tabs">
         <button type="button" class="{email_active}" onclick="switchMode('email')">Email ID Login</button>
@@ -248,7 +346,9 @@ def logout():
 
 @app.before_request
 def protect():
-    if request.endpoint not in ("login", "login_google", "login_google_callback", "static") and not logged():
+    if request.endpoint in ("login", "login_google", "login_google_callback", "manifest", "app_icon", "service_worker", "static"):
+        return None
+    if not logged():
         return redirect("/login")
 
 @app.route("/account", methods=["GET", "POST"])
@@ -660,4 +760,5 @@ def staff():
     return page(f"""<div class="card"><h2>Staff Accounts</h2><form method="post" class="form"><div class="field">Username<input name="username" required></div><div class="field">Email (optional)<input type="email" name="email" placeholder="user@example.com"></div><div class="field">Temporary Password<input name="password" required minlength="8"></div><div class="field">Role<select name="role"><option value="staff">Staff</option><option value="manager">Manager</option><option value="admin">Admin</option></select></div><button class="primary">Create Staff Login</button></form></div><div class="card"><h3>Users</h3><table><tr><th>Username</th><th>Email</th><th>Role</th></tr>{trs}</table></div>""")
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    host = "0.0.0.0" if os.environ.get("ALLOW_LAN") == "1" else "127.0.0.1"
+    app.run(host=host, port=5000, debug=False)
